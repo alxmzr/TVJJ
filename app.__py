@@ -1,0 +1,94 @@
+# import os
+# os.system('pip install git+https://github.com/rongardF/tvdatafeed.git')
+import streamlit as st
+import pandas as pd
+import sqlite3
+from streamlit_lightweight_charts import renderLightweightCharts
+from tvDatafeed import TvDatafeed, Interval
+
+# Настройка страницы
+st.set_page_config(layout="wide", page_title="AI Trading Journal")
+
+def get_data():
+    """Загрузка сделок из базы"""
+    conn = sqlite3.connect('trading_journal.db')
+    df = pd.read_sql_query("SELECT * FROM trades", conn)
+    conn.close()
+    return df
+
+st.title("📈 Мой Торговый Журнал")
+
+# --- БЛОК 1: МЕТРИКИ ---
+df = get_data()
+if not df.empty:
+    total_pnl = df['pnl'].sum()
+    win_rate = (len(df[df['pnl'] > 0]) / len(df)) * 100
+    
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Общий Профит", f"${total_pnl:.2f}")
+    col2.metric("Win Rate", f"{win_rate:.1f}%")
+    col3.metric("Всего сделок", len(df))
+
+    # --- БЛОК 2: ГРАФИК ДОХОДНОСТИ (Equity Curve) ---
+    st.subheader("Кривая доходности")
+    df['cumulative_pnl'] = df['pnl'].cumsum()
+    st.line_chart(df['cumulative_pnl'])
+
+# --- БЛОК 3: ИНТЕРАКТИВНЫЙ ГРАФИК (Lightweight Charts) ---
+st.subheader("Анализ последней сделки")
+
+if not df.empty:
+    last_trade = df.iloc[-1]
+    st.write(f"Визуализация для: **{last_trade['symbol']}** ({last_trade['side']})")
+    
+    # Инициализация TVDatafeed (без логина для базовых данных)
+    tv = TvDatafeed()
+    # Получаем историю (например, 100 свечей вокруг сделки)
+    hist = tv.get_hist(symbol=last_trade['symbol'].split(':')[-1], 
+                        exchange=last_trade['symbol'].split(':')[0], 
+                        interval=Interval.in_1_hour, n_bars=100)
+    
+    if hist is not None:
+        # Форматируем данные для Lightweight Charts
+        chart_data = [
+            {
+                "time": str(idx),
+                "open": row['open'], "high": row['high'], 
+                "low": row['low'], "close": row['close']
+            } for idx, row in hist.iterrows()
+        ]
+        
+        # Настройка отображения (Markers для входа/выхода)
+        chart_options = {
+            "layout": {"backgroundColor": "#131722", "textColor": "#d1d4dc"},
+            "grid": {"vertLines": {"color": "#363c4e"}, "horzLines": {"color": "#363c4e"}},
+        }
+        
+        # renderLightweightCharts([{"data": chart_data, "type": "Candlestick"}], chart_options)
+        # Было:
+
+    # 1. Формируем список серий (только данные и тип)
+        series_to_render = [
+            {
+                "type": "Candlestick",
+                "data": chart_data,
+                "options": {
+                    "upColor": "#26a69a", 
+                    "downColor": "#ef5350", 
+                    "borderVisible": False, 
+                    "wickUpColor": "#26a69a", 
+                    "wickDownColor": "#ef5350"
+                }
+            }
+        ]
+
+    # 2. Вызываем функцию без именованных аргументов (просто через запятую)
+    # Порядок: Данные, Настройки, Ключ
+    renderLightweightCharts(series_to_render, chart_options, "my_unique_chart_key")
+
+else:
+    st.info("Добавьте свою первую сделку, чтобы увидеть аналитику!")
+
+# --- БЛОК 4: ТАБЛИЦА СДЕЛОК ---
+st.subheader("История сделок")
+st.dataframe(df.sort_values(by='id', ascending=False), use_container_width=True)

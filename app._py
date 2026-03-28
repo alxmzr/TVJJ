@@ -1,0 +1,202 @@
+# import os
+# os.system('pip install git+https://github.com/rongardF/tvdatafeed.git')
+import streamlit as st
+import pandas as pd
+import sqlite3
+from streamlit_lightweight_charts import renderLightweightCharts
+from tvDatafeed import TvDatafeed, Interval
+import plotly.graph_objects as go
+
+# Настройка страницы
+st.set_page_config(layout="wide", page_title="AI Trading Journal")
+
+def get_data():
+    """Загрузка сделок из базы"""
+    conn = sqlite3.connect('trading_journal.db')
+    df = pd.read_sql_query("SELECT * FROM trades", conn)
+    conn.close()
+    return df
+
+st.title("📈 Мой Торговый Журнал")
+
+st.sidebar.header("➕ Добавить новую сделку")
+
+with st.sidebar.form("trade_form", clear_on_submit=True):
+    symbol = st.text_input("Инструмент", value="BTCUSDT")
+    side = st.selectbox("Направление", ["BUY", "SELL"])
+    entry = st.number_input("Цена входа", format="%.5f")
+    exit_p = st.number_input("Цена выхода", format="%.5f")
+    units = st.number_input("Объем (Units)", value=1.0)
+    strategy = st.text_input("Стратегия", value="Trend Follow")
+    
+    submitted = st.form_submit_button("Сохранить сделку")
+    
+    if submitted:
+        # Расчет PnL
+        pnl = (exit_p - entry) * units if side == "BUY" else (entry - exit_p) * units
+        
+        # Сохранение в SQLite
+        try:
+            conn = sqlite3.connect('trading_journal.db')
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO trades (symbol, side, entry_price, exit_price, units, pnl, strategy_tag, open_time)
+                VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ''', (symbol, side, entry, exit_p, units, pnl, strategy))
+            conn.commit()
+            conn.close()
+            st.sidebar.success(f"Сделка по {symbol} сохранена! PnL: ${pnl:.2f}")
+            st.rerun() # Перезапуск страницы для обновления графиков
+        except Exception as e:
+            st.sidebar.error(f"Ошибка: {e}")
+
+# --- БЛОК 1: МЕТРИКИ ---
+df = get_data()
+if not df.empty:
+    total_pnl = df['pnl'].sum()
+    win_rate = (len(df[df['pnl'] > 0]) / len(df)) * 100
+    
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Общий Профит", f"${total_pnl:.2f}")
+    col2.metric("Win Rate", f"{win_rate:.1f}%")
+    col3.metric("Всего сделок", len(df))
+
+    # --- БЛОК 2: ГРАФИК ДОХОДНОСТИ (Equity Curve) ---
+    st.subheader("Кривая доходности")
+    df['cumulative_pnl'] = df['pnl'].cumsum()
+    st.line_chart(df['cumulative_pnl'])
+
+# --- БЛОК 3: ИНТЕРАКТИВНЫЙ ГРАФИК (Lightweight Charts) ---
+st.subheader("Анализ последней сделки")
+
+if not df.empty:
+    last_trade = df.iloc[-1]
+    st.write(f"Визуализация для: **{last_trade['symbol']}** ({last_trade['side']})")
+    
+    # Инициализация TVDatafeed (без логина для базовых данных)
+    tv = TvDatafeed()
+    # Получаем историю (например, 100 свечей вокруг сделки)
+    hist = tv.get_hist(symbol=last_trade['symbol'].split(':')[-1], 
+                        exchange=last_trade['symbol'].split(':')[0], 
+                        interval=Interval.in_1_hour, n_bars=100)
+    
+    if hist is not None:
+        st.subheader(f"Анализ сделки по {last_trade['symbol']}")
+        
+        # Создаем график "Японские свечи"
+        fig = go.Figure(data=[go.Candlestick(
+            x=hist.index,
+            open=hist['open'],
+            high=hist['high'],
+            low=hist['low'],
+            close=hist['close'],
+            name='Market'
+        )])
+
+        # Рисуем "Коробочку" P&L
+        color = "rgba(38, 166, 154, 0.3)" if last_trade['pnl'] > 0 else "rgba(239, 83, 80, 0.3)"
+        line_color = "#26a69a" if last_trade['pnl'] > 0 else "#ef5350"
+
+        # Добавляем горизонтальные линии входа и выхода
+        fig.add_hline(y=last_trade['entry_price'], line_dash="dash", line_color="#2962FF", annotation_text="ENTRY")
+        fig.add_hline(y=last_trade['exit_price'], line_dash="dash", line_color=line_color, annotation_text="EXIT")
+
+        # Настройка стиля (темная тема как в TradingView)
+        fig.update_layout(
+            template="plotly_dark",
+            xaxis_rangeslider_visible=False,
+            height=600,
+            margin=dict(l=10, r=10, t=10, b=10)
+        )
+
+        # Отображаем график в Streamlit
+        st.plotly_chart(fig, use_container_width=True)
+        
+    # --- ЭТАП 5: АНАЛИТИКА И ИИ ---
+st.divider()
+col_stats, col_ai = st.columns([1, 1])
+
+with col_stats:
+    st.subheader("📊 Честная статистика")
+    if not df.empty:
+        # Убеждаемся, что PnL — числовой тип
+        df['pnl'] = pd.to_numeric(df['pnl'], errors='coerce')
+        
+        wins = df[df['pnl'] > 0]['pnl']
+        losses = df[df['pnl'] < 0]['pnl'].abs()
+        
+        # Защита от деления на ноль для Profit Factor
+        total_losses = losses.sum()
+        pf = wins.sum() / total_losses if total_losses > 0 else (wins.sum() if wins.sum() > 0 else 0)
+        
+        expectancy = df['pnl'].mean()
+        
+        st.write(f"**Profit Factor:** {pf:.2f}")
+        st.write(f"**Матожидание:** ${expectancy:.2f}")
+        st.write(f"**Лучшая сделка:** ${df['pnl'].max():.2f}")
+        st.write(f"**Худшая сделка:** ${df['pnl'].min():.2f}")
+
+    st.subheader("🗓 Прибыль по дням недели")
+    if not df.empty:
+        # Важно: создаем копию, чтобы не менять основной df
+        stats_df = df.copy()
+        stats_df['open_time'] = pd.to_datetime(stats_df['open_time'])
+        stats_df['day'] = stats_df['open_time'].dt.day_name()
+        
+        # Считаем сумму PnL по дням
+        day_stats = stats_df.groupby('day')['pnl'].sum()
+        
+        # Сортируем дни правильно (чтобы не по алфавиту)
+        days_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
+        day_stats = day_stats.reindex(days_order).fillna(0) # Заменяем пустоту на 0
+        
+        st.bar_chart(day_stats) 
+    
+    st.subheader("🗓 Прибыль по часам")
+
+    if not df.empty:
+        # Создаем копию данных для анализа
+        stats_df = df.copy()
+        # Преобразуем время (если в базе это строка)
+        stats_df['open_time'] = pd.to_datetime(stats_df['open_time'])
+        # Извлекаем название дня недели
+        stats_df['day'] = stats_df['open_time'].dt.day_name()
+        
+        # Группируем PnL по дням
+        day_stats = stats_df.groupby('day')['pnl'].sum()
+        
+        # Сортируем дни в правильном порядке (не по алфавиту)
+        days_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
+        day_stats = day_stats.reindex(days_order).fillna(0)
+        
+        # Цветовая индикация: зеленый для профитных дней, красный для убыточных
+        colors = ['#26a69a' if x > 0 else '#ef5350' for x in day_stats]
+        
+        import plotly.express as px
+        fig_days = px.bar(
+            x=day_stats.index, 
+            y=day_stats.values,
+            labels={'x': 'День недели', 'y': 'Чистый PnL ($)'},
+            title="Прибыль/Убыток по дням"
+        )
+        fig_days.update_traces(marker_color=colors)
+        fig_days.update_layout(template="plotly_dark")
+        
+        st.plotly_chart(fig_days, use_container_width=True)  
+
+        st.divider() 
+
+with col_ai:
+    st.subheader("🤖 Вердикт ИИ")
+    if st.button("Проанализировать торговлю"):
+        # Если хочешь сделать ИИ более реальным без API:
+        if not df.empty:
+            if pf < 1:
+                st.warning("ИИ: Система убыточна. Главная причина: средний убыток больше средней прибыли. Рекомендую пересмотреть риск-менеджмент.")
+            elif win_rate < 40:
+                st.info("ИИ: У вас низкий процент побед, но вы вывозите за счет крупных тейков. Психологически это сложно, будьте осторожны.")
+            else:
+                st.success("ИИ: Статистика здоровая. Продолжайте торговать в том же духе, но следите за просадкой.")
+        else:
+            st.info("Добавьте сделки для анализа!")
+            
